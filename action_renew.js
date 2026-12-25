@@ -5,9 +5,56 @@ const fs = require('fs');
 const path = require('path');
 const { spawn, exec } = require('child_process');
 const http = require('http');
+const https = require('https');
+const net = require('net');
+const tls = require('tls');
 
 const TG_BOT_TOKEN = process.env.TG_BOT_TOKEN;
 const TG_CHAT_ID = process.env.TG_CHAT_ID;
+const NTFY_TOPIC = process.env.NTFY_TOPIC;
+const NTFY_SERVER = (process.env.NTFY_SERVER || 'https://ntfy.sh').replace(/\/+$/, '');
+
+function encodeHeader(str) {
+    return '=?UTF-8?B?' + Buffer.from(String(str), 'utf8').toString('base64') + '?=';
+}
+
+async function sendNtfy(title, message, imagePath = null, priority = 'default') {
+    if (!NTFY_TOPIC) {
+        console.log('[Ntfy] 未配置 NTFY_TOPIC，跳过 Ntfy 推送。');
+        return;
+    }
+    const url = `${NTFY_SERVER}/${encodeURIComponent(NTFY_TOPIC)}`;
+    const plainText = String(message).replace(/\*/g, '').slice(0, 3000);
+    try {
+        const res = await axios.post(url, plainText, {
+            timeout: 15000,
+            headers: {
+                'Title': encodeHeader(title),
+                'Tags': priority === 'high' ? 'warning' : 'white_check_mark',
+                'Priority': priority
+            }
+        });
+        console.log(`[Ntfy] 文字推送成功 (HTTP ${res.status})`);
+    } catch (e) {
+        console.error('[Ntfy] 文字推送失败:', e.message);
+    }
+    if (imagePath && fs.existsSync(imagePath)) {
+        try {
+            const res = await axios.put(url, fs.readFileSync(imagePath), {
+                timeout: 20000,
+                headers: {
+                    'Title': encodeHeader(title + ' - 截图'),
+                    'Filename': path.basename(imagePath),
+                    'Content-Type': 'image/png',
+                    'Priority': priority
+                }
+            });
+            console.log(`[Ntfy] 截图推送成功 (HTTP ${res.status})`);
+        } catch (e) {
+            console.error('[Ntfy] 截图推送失败:', e.message);
+        }
+    }
+}
 
 async function sendTelegramMessage(message, imagePath = null) {
     if (!TG_BOT_TOKEN || !TG_CHAT_ID) return;
@@ -41,6 +88,22 @@ async function sendTelegramMessage(message, imagePath = null) {
     }
 }
 
+async function notify(title, message, imagePath = null, isFailure = false) {
+    await sendNtfy(title, message, imagePath, isFailure ? 'high' : 'default');
+    try {
+        await sendTelegramMessage(message, imagePath);
+    } catch (e) {
+        console.error('[Telegram] 推送异常:', e.message);
+    }
+}
+
+async function saveScreenshot(page, suffix, userIdx) {
+    const photoDir = path.join(process.cwd(), 'screenshots');
+    try { if (!fs.existsSync(photoDir)) fs.mkdirSync(photoDir, { recursive: true }); } catch (e) {}
+    const shotPath = path.join(photoDir, `user_${userIdx + 1}_${suffix}.png`);
+    try { await page.screenshot({ path: shotPath, fullPage: true }); return shotPath; } catch (e) { return null; }
+}
+
 // 启用 stealth 插件
 chromium.use(stealth);
 
@@ -54,20 +117,84 @@ process.env.NO_PROXY = 'localhost,127.0.0.1';
 // --- Proxy Configuration ---
 const HTTP_PROXY = process.env.HTTP_PROXY;
 let PROXY_CONFIG = null;
+let PROXY_CONFIG_ERROR = null;
+let CHROME_PROXY_SERVER = null;
+let LOCAL_RELAY = null;
 
 if (HTTP_PROXY) {
     try {
         const proxyUrl = new URL(HTTP_PROXY);
+        if (proxyUrl.password) console.log(`::add-mask::${decodeURIComponent(proxyUrl.password)}`);
         PROXY_CONFIG = {
+            protocol: proxyUrl.protocol.replace(':', ''),
             server: `${proxyUrl.protocol}//${proxyUrl.hostname}:${proxyUrl.port}`,
+            hostname: proxyUrl.hostname,
+            port: Number(proxyUrl.port || (proxyUrl.protocol === 'https:' ? 443 : 80)),
             username: proxyUrl.username ? decodeURIComponent(proxyUrl.username) : undefined,
-            password: proxyUrl.password ? decodeURIComponent(proxyUrl.password) : undefined
+            password: proxyUrl.password ? decodeURIComponent(proxyUrl.password) : ''
         };
         console.log(`[代理] 检测到配置: 服务器=${PROXY_CONFIG.server}, 认证=${PROXY_CONFIG.username ? '是' : '否'}`);
     } catch (e) {
-        console.error('[代理] TODO HTTP_PROXY 格式无效。期望格式: http://user:pass@host:port 或 http://host:port');
-        process.exit(1);
+        PROXY_CONFIG_ERROR = 'HTTP_PROXY 格式无效，期望 http://user:pass@host:port 或 http://host:port';
+        console.error('[代理] ' + PROXY_CONFIG_ERROR);
     }
+}
+if (NTFY_TOPIC) console.log(`::add-mask::${NTFY_TOPIC}`);
+
+// 带账号密码的代理浏览器无法直接弹窗认证：本地起一个 127.0.0.1 转发代理自动附加 Proxy-Authorization
+function startProxyAuthRelay() {
+    return new Promise((resolve, reject) => {
+        if (!PROXY_CONFIG) return resolve(null);
+        if (!PROXY_CONFIG.username) {
+            CHROME_PROXY_SERVER = PROXY_CONFIG.server;
+            return resolve(null);
+        }
+        const authHeader = 'Basic ' + Buffer.from(`${PROXY_CONFIG.username}:${PROXY_CONFIG.password || ''}`).toString('base64');
+        const upMod = PROXY_CONFIG.protocol === 'https' ? https : http;
+        const server = http.createServer((req, res) => {
+            const headers = Object.assign({}, req.headers, { 'proxy-authorization': authHeader });
+            const ureq = upMod.request({
+                hostname: PROXY_CONFIG.hostname,
+                port: PROXY_CONFIG.port,
+                method: req.method,
+                path: req.url,
+                headers: headers,
+                timeout: 20000
+            }, ures => {
+                res.writeHead(ures.statusCode || 502, ures.headers);
+                ures.pipe(res);
+            });
+            ureq.on('timeout', () => ureq.destroy());
+            ureq.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+            req.pipe(ureq);
+        });
+        server.on('connect', (req, clientSocket, head) => {
+            const connectRaw = `CONNECT ${req.url} HTTP/1.1\r\nHost: ${req.url}\r\nProxy-Authorization: ${authHeader}\r\n\r\n`;
+            const upSocket = PROXY_CONFIG.protocol === 'https'
+                ? tls.connect({ host: PROXY_CONFIG.hostname, port: PROXY_CONFIG.port, servername: PROXY_CONFIG.hostname }, () => upSocket.write(connectRaw))
+                : net.connect(PROXY_CONFIG.port, PROXY_CONFIG.hostname, () => upSocket.write(connectRaw));
+            let buf = Buffer.alloc(0);
+            const onData = chunk => {
+                buf = Buffer.concat([buf, chunk]);
+                const idx = buf.indexOf('\r\n\r\n');
+                if (idx === -1) return;
+                upSocket.removeListener('data', onData);
+                clientSocket.write(buf);
+                if (head && head.length) upSocket.write(head);
+                upSocket.pipe(clientSocket);
+                clientSocket.pipe(upSocket);
+            };
+            upSocket.on('data', onData);
+            upSocket.on('error', () => clientSocket.destroy());
+            clientSocket.on('error', () => upSocket.destroy());
+        });
+        server.listen(0, '127.0.0.1', () => {
+            CHROME_PROXY_SERVER = `http://127.0.0.1:${server.address().port}`;
+            console.log(`[代理] 本地认证转发已启动: ${CHROME_PROXY_SERVER}`);
+            resolve(server);
+        });
+        server.on('error', reject);
+    });
 }
 
 // --- INJECTED_SCRIPT ---
@@ -130,24 +257,17 @@ async function checkProxy() {
 
     console.log('[代理] 正在验证代理连接...');
     try {
+        const u = new URL(CHROME_PROXY_SERVER);
         const axiosConfig = {
-            proxy: {
-                protocol: 'http',
-                host: new URL(PROXY_CONFIG.server).hostname,
-                port: new URL(PROXY_CONFIG.server).port,
-            },
-            timeout: 10000
+            proxy: { protocol: 'http', host: u.hostname, port: Number(u.port) },
+            timeout: 15000
         };
-
-        if (PROXY_CONFIG.username && PROXY_CONFIG.password) {
-            axiosConfig.proxy.auth = {
-                username: PROXY_CONFIG.username,
-                password: PROXY_CONFIG.password
-            };
-        }
-
         await axios.get('https://www.google.com', axiosConfig);
         console.log('[代理] 连接成功！');
+        try {
+            const ipRes = await axios.get('https://api.ipify.org', Object.assign({}, axiosConfig, { timeout: 8000 }));
+            console.log(`[代理] 出口 IP: ${ipRes.data}`);
+        } catch (e) { }
         return true;
     } catch (error) {
         console.error(`[代理] 连接失败: ${error.message}`);
@@ -186,8 +306,8 @@ async function launchChrome() {
         '--user-data-dir=/tmp/chrome_user_data' // 必须指定用户数据目录，否则远程调试可能失败
     ];
 
-    if (PROXY_CONFIG) {
-        args.push(`--proxy-server=${PROXY_CONFIG.server}`);
+    if (PROXY_CONFIG && CHROME_PROXY_SERVER) {
+        args.push(`--proxy-server=${CHROME_PROXY_SERVER}`);
         args.push('--proxy-bypass-list=<-loopback>');
     }
     // 添加针对 Linux 环境的额外稳定性参数
@@ -239,66 +359,93 @@ function getUsers() {
     return [];
 }
 
+async function clickAtCdp(page, clickX, clickY) {
+    const client = await page.context().newCDPSession(page);
+    try {
+        await client.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: clickX - 8, y: clickY + 3 });
+        await new Promise(r => setTimeout(r, 120 + Math.random() * 100));
+        await client.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: clickX, y: clickY });
+        await new Promise(r => setTimeout(r, 80));
+        await client.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: clickX, y: clickY, button: 'left', clickCount: 1 });
+        await new Promise(r => setTimeout(r, 60 + Math.random() * 60));
+        await client.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: clickX, y: clickY, button: 'left', clickCount: 1 });
+    } finally {
+        await client.detach().catch(() => {});
+    }
+}
+
 async function attemptTurnstileCdp(page) {
     const frames = page.frames();
     for (const frame of frames) {
         try {
+            if (!frame.url().includes('cloudflare') && !frame.url().includes('challenges')) continue;
             const data = await frame.evaluate(() => window.__turnstile_data).catch(() => null);
-
             if (data) {
-                console.log('>> 在 frame 中发现 Turnstile。比例:', data);
-
                 const iframeElement = await frame.frameElement();
                 if (!iframeElement) continue;
-
                 const box = await iframeElement.boundingBox();
                 if (!box) continue;
-
                 const clickX = box.x + (box.width * data.xRatio);
                 const clickY = box.y + (box.height * data.yRatio);
-
-                console.log(`>> 计算点击坐标: (${clickX.toFixed(2)}, ${clickY.toFixed(2)})`);
-
-                const client = await page.context().newCDPSession(page);
-
-                await client.send('Input.dispatchMouseEvent', {
-                    type: 'mousePressed',
-                    x: clickX,
-                    y: clickY,
-                    button: 'left',
-                    clickCount: 1
-                });
-
-                await new Promise(r => setTimeout(r, 50 + Math.random() * 100));
-
-                await client.send('Input.dispatchMouseEvent', {
-                    type: 'mouseReleased',
-                    x: clickX,
-                    y: clickY,
-                    button: 'left',
-                    clickCount: 1
-                });
-
-                console.log('>> CDP 点击已发送。');
-                await client.detach();
+                console.log(`>> Turnstile 坐标点击(ShadowHook): (${clickX.toFixed(1)}, ${clickY.toFixed(1)})`);
+                await clickAtCdp(page, clickX, clickY);
                 return true;
             }
+        } catch (e) { }
+    }
+    for (const frame of frames) {
+        try {
+            if (!frame.url().includes('challenges.cloudflare.com')) continue;
+            const iframeElement = await frame.frameElement();
+            if (!iframeElement) continue;
+            const box = await iframeElement.boundingBox();
+            if (!box || box.width < 150 || box.height < 40) continue;
+            const clickX = box.x + 30;
+            const clickY = box.y + box.height / 2;
+            console.log(`>> Turnstile 坐标点击(兜底): (${clickX.toFixed(1)}, ${clickY.toFixed(1)})`);
+            await clickAtCdp(page, clickX, clickY);
+            return true;
         } catch (e) { }
     }
     return false;
 }
 
+async function getTurnstileTokenLength(page) {
+    for (const frame of page.frames()) {
+        try {
+            const len = await frame.evaluate(() => {
+                const el = document.querySelector('input[name="cf-turnstile-response"]');
+                return el && el.value ? el.value.length : 0;
+            });
+            if (len > 0) return len;
+        } catch (e) { }
+    }
+    return 0;
+}
+
 (async () => {
-    const users = getUsers();
-    if (users.length === 0) {
-        console.log('未在 process.env.USERS_JSON 中找到用户');
+    if (NTFY_TOPIC && NTFY_TOPIC.length < 12) {
+        console.log('提醒：NTFY_TOPIC 长度过短容易被他人猜到，建议使用随机长字符串作为 Topic 名称。');
+    }
+
+    if (PROXY_CONFIG_ERROR) {
+        await notify('Katabump 代理配置错误', PROXY_CONFIG_ERROR, null, true);
         process.exit(1);
     }
 
+    const users = getUsers();
+    if (users.length === 0) {
+        console.log('未在 process.env.USERS_JSON 中找到用户或格式错误');
+        await notify('Katabump 续期失败：未配置账号', 'USERS_JSON 为空或格式无效，请在 GitHub Secrets 中配置 [{"username":"邮箱","password":"密码"}]', null, true);
+        process.exit(1);
+    }
+
+    LOCAL_RELAY = await startProxyAuthRelay();
     if (PROXY_CONFIG) {
         const isValid = await checkProxy();
         if (!isValid) {
             console.error('[代理] 代理无效，终止运行。');
+            await notify('Katabump 续期失败：代理不可用', 'HTTP_PROXY 连接测试失败，请检查代理地址/账号密码或流量余额。', null, true);
             process.exit(1);
         }
     }
@@ -320,6 +467,7 @@ async function attemptTurnstileCdp(page) {
 
     if (!browser) {
         console.error('连接失败。退出。');
+        await notify('Katabump 续期失败：浏览器启动异常', 'Chrome 启动后无法通过 CDP 连接。', null, true);
         process.exit(1);
     }
 
@@ -327,18 +475,12 @@ async function attemptTurnstileCdp(page) {
     let page = context.pages().length > 0 ? context.pages()[0] : await context.newPage();
     page.setDefaultTimeout(60000);
 
-    if (PROXY_CONFIG && PROXY_CONFIG.username) {
-        console.log('[代理] 正在设置认证...');
-        await context.setHTTPCredentials({
-            username: PROXY_CONFIG.username,
-            password: PROXY_CONFIG.password
-        });
-    } else {
-        await context.setHTTPCredentials(null);
-    }
-
     await page.addInitScript(INJECTED_SCRIPT);
     console.log('注入脚本已添加。');
+
+    const failures = [];
+    let renewedCount = 0;
+    let notDueCount = 0;
 
     for (let i = 0; i < users.length; i++) {
         const user = users[i];
@@ -367,6 +509,7 @@ async function attemptTurnstileCdp(page) {
             }
 
             console.log('正在输入凭据...');
+            let tokenLen = 0;
             try {
                 const emailInput = page.getByRole('textbox', { name: 'Email' });
                 await emailInput.waitFor({ state: 'visible', timeout: 5000 });
@@ -376,67 +519,57 @@ async function attemptTurnstileCdp(page) {
                 await page.waitForTimeout(500);
 
                 // --- Cloudflare Turnstile Bypass for Login ---
-                console.log('   >> 正在登录前检查 Turnstile (使用 CDP 绕过)...');
-                let cdpClickResult = false;
-                for (let findAttempt = 0; findAttempt < 15; findAttempt++) {
-                    cdpClickResult = await attemptTurnstileCdp(page);
-                    if (cdpClickResult) break;
-                    await page.waitForTimeout(1000);
-                }
-
-                if (cdpClickResult) {
-                    console.log('   >> 登录 CDP 点击生效。正在等待最多 10秒 Cloudflare 成功标志...');
-                    for (let waitSec = 0; waitSec < 10; waitSec++) {
-                        const frames = page.frames();
-                        let isSuccess = false;
-                        for (const f of frames) {
-                            if (f.url().includes('cloudflare')) {
-                                try {
-                                    if (await f.getByText('Success!', { exact: false }).isVisible({ timeout: 500 })) {
-                                        isSuccess = true;
-                                        break;
-                                    }
-                                } catch (e) { }
-                            }
+                console.log('   >> 正在检查登录页 Turnstile...');
+                await page.waitForTimeout(2000);
+                tokenLen = await getTurnstileTokenLength(page);
+                for (let findAttempt = 0; findAttempt < 15 && tokenLen < 50; findAttempt++) {
+                    const clicked = await attemptTurnstileCdp(page);
+                    if (clicked) {
+                        for (let w = 0; w < 6; w++) {
+                            await page.waitForTimeout(1000);
+                            tokenLen = await getTurnstileTokenLength(page);
+                            if (tokenLen >= 50) break;
                         }
-                        if (isSuccess) {
-                            console.log('   >> 登录前 Turnstile 验证成功。');
-                            break;
-                        }
-                        await page.waitForTimeout(1000);
+                        if (tokenLen >= 50) break;
                     }
-                } else {
-                    console.log('   >> 登录前未检测到或未点击 Turnstile，继续操作...');
+                    await page.waitForTimeout(1000);
+                    tokenLen = await getTurnstileTokenLength(page);
                 }
-                // --------------------------------------------
+                console.log(`   >> 登录 Turnstile token 长度: ${tokenLen} (${tokenLen >= 50 ? '已获取' : '未获取'})`);
 
                 await page.getByRole('button', { name: 'Login', exact: true }).click();
+                await page.waitForTimeout(5000);
 
-                // User Request: Check for incorrect password
-                try {
-                    const errorMsg = page.getByText('Incorrect password or no account');
-                    if (await errorMsg.isVisible({ timeout: 3000 })) {
-                        console.error(`   >> ❌ 登录失败: 用户 ${user.username} 账号或密码错误`);
-                        const failShotPath = path.join(photoDir, `${safeUsername}.png`);
-                        try { await page.screenshot({ path: failShotPath, fullPage: true }); } catch (e) { }
-
-                        await sendTelegramMessage(`❌ *登录失败*\n用户: ${user.username}\n原因: 账号或密码错误`, failShotPath);
-
-                        continue;
-                    }
-                } catch (e) { }
-
+                if (await page.getByText('Incorrect password or no account').first().isVisible().catch(() => false)) {
+                    const reason = '账号或密码错误';
+                    console.error('   >> ❌ 登录失败: ' + reason);
+                    const failShotPath = await saveScreenshot(page, 'login_wrong_pass', i);
+                    await notify('Katabump 登录失败：账号或密码错误', `用户: ${user.username}\n原因: ${reason}`, failShotPath, true);
+                    failures.push(`用户${i + 1}: 账号或密码错误`);
+                    continue;
+                }
             } catch (e) {
-                console.log('登录错误:', e.message);
+                console.log('登录过程异常:', e.message);
             }
 
             console.log('正在寻找 "See" 链接...');
+            let seeClicked = false;
             try {
                 await page.getByRole('link', { name: 'See' }).first().waitFor({ timeout: 15000 });
                 await page.waitForTimeout(1000);
                 await page.getByRole('link', { name: 'See' }).first().click();
-            } catch (e) {
-                console.log('未找到 "See" 按钮。');
+                seeClicked = true;
+            } catch (e) { }
+
+            if (!seeClicked) {
+                const stillOnLogin = page.url().includes('/auth/login');
+                const reason = stillOnLogin
+                    ? `登录未成功（仍在登录页，Turnstile token 长度 ${tokenLen}）。若 token 已获取但登录被拒，通常是出口 IP 被 Cloudflare 拦截，需要配置干净住宅代理 HTTP_PROXY。`
+                    : `登录后未找到服务器入口（当前页面: ${page.url().slice(0, 120)}）`;
+                console.error('   >> ❌ ' + reason);
+                const shotPath = await saveScreenshot(page, 'login_blocked', i);
+                await notify('Katabump 续期失败：登录受阻', `用户: ${user.username}\n原因: ${reason}`, shotPath, true);
+                failures.push(`用户${i + 1}: 登录受阻`);
                 continue;
             }
 
@@ -508,16 +641,9 @@ async function attemptTurnstileCdp(page) {
 
                                     console.log(`   >> ⏳ 暂无法续期。下次可用时间: ${dateStr}`);
 
-                                    // 截图证明
-                                    const fs = require('fs');
-                                    const path = require('path');
-                                    const photoDir = path.join(process.cwd(), 'screenshots');
-                                    if (!fs.existsSync(photoDir)) fs.mkdirSync(photoDir, { recursive: true });
-                                    const safeUser = user.username.replace(/[^a-z0-9]/gi, '_');
-                                    const skipShotPath = path.join(photoDir, `${safeUser}_skip.png`);
-                                    try { await page.screenshot({ path: skipShotPath, fullPage: true }); } catch (e) { }
-
-                                    await sendTelegramMessage(`⏳ *暂无法续期 (跳过)*\n用户: ${user.username}\n原因: 还没到时间\n下次可用: ${dateStr}`, skipShotPath);
+                                    const skipShotPath = await saveScreenshot(page, 'not_due', i);
+                                    await notify('Katabump 暂未到续期时间', `⏳ 暂无法续期 (正常跳过)\n用户: ${user.username}\n原因: 还没到可续期时间\n下次可用: ${dateStr}`, skipShotPath, false);
+                                    notDueCount++;
 
                                     renewSuccess = true; // 标记完成，跳出重试
                                     try {
@@ -562,16 +688,9 @@ async function attemptTurnstileCdp(page) {
                         if (!await modal.isVisible()) {
                             console.log('   >> ✅ Modal closed. Renew successful!');
 
-                            // 截图成功状态
-                            const fs = require('fs');
-                            const path = require('path');
-                            const photoDir = path.join(process.cwd(), 'screenshots');
-                            if (!fs.existsSync(photoDir)) fs.mkdirSync(photoDir, { recursive: true });
-                            const safeUser = user.username.replace(/[^a-z0-9]/gi, '_');
-                            const successShotPath = path.join(photoDir, `${safeUser}_success.png`);
-                            try { await page.screenshot({ path: successShotPath, fullPage: true }); } catch (e) { }
-
-                            await sendTelegramMessage(`✅ *续期成功*\n用户: ${user.username}\n状态: 服务器已成功续期！`, successShotPath);
+                            const successShotPath = await saveScreenshot(page, 'renewed', i);
+                            await notify('Katabump 续期成功', `✅ 续期成功\n用户: ${user.username}\n状态: 服务器已成功续期！`, successShotPath, false);
+                            renewedCount++;
                             renewSuccess = true;
                             break;
                         } else {
@@ -588,12 +707,23 @@ async function attemptTurnstileCdp(page) {
                     }
 
                 } else {
-                    console.log('未找到 Renew 按钮 (服务器可能已续期或页面加载错误)。');
+                    console.log('未找到 Renew 按钮。');
                     break;
                 }
             }
+
+            if (!renewSuccess) {
+                const reason = `续期未成功（20 次尝试未成功或 Renew 按钮不可用），请查看截图确认账户状态。当前页面: ${page.url().slice(0, 100)}`;
+                console.error('   >> ❌ ' + reason);
+                const failShot = await saveScreenshot(page, 'renew_failed', i);
+                await notify('Katabump 续期失败', `❌ 续期失败\n用户: ${user.username}\n原因: ${reason}`, failShot, true);
+                failures.push(`用户${i + 1}: 续期未成功`);
+            }
         } catch (err) {
-            console.error(`Error processing user:`, err);
+            console.error('处理用户异常:', err);
+            const failShot = await saveScreenshot(page, 'exception', i);
+            await notify('Katabump 续期异常', `❌ 续期脚本异常\n用户: ${user.username}\n错误: ${String(err.message || err).slice(0, 250)}`, failShot, true);
+            failures.push(`用户${i + 1}: 异常 ${String(err.message || err).slice(0, 80)}`);
         }
 
         // Snapshot before handling next user
@@ -614,7 +744,16 @@ async function attemptTurnstileCdp(page) {
         console.log(`用户处理完成\n`);
     }
 
-    console.log('完成。');
-    await browser.close();
+    console.log(`完成。续期成功 ${renewedCount}，未到时间 ${notDueCount}，失败 ${failures.length}`);
+    try { await browser.close(); } catch (e) {}
+    if (LOCAL_RELAY) { try { LOCAL_RELAY.close(); } catch (e) {} }
+    if (failures.length > 0) {
+        console.log('::error::续期失败用户: ' + failures.join('; '));
+        process.exit(1);
+    }
     process.exit(0);
-})();
+})().catch(async err => {
+    console.error('未捕获异常:', err);
+    try { await notify('Katabump 续期脚本崩溃', String(err && err.stack || err).slice(0, 1500), null, true); } catch (e) {}
+    process.exit(1);
+});
